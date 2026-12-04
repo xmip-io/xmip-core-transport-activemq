@@ -3,7 +3,7 @@ name = "xmip-core-transport-activemq"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-activemq"
+repository = "https://github.com/xmip-io/xmip-core-transport-activemq"
 description = "ActiveMQ transport: STOMP 1.2 to ActiveMQ Classic and Artemis — connect, send with receipt, subscribe with client-individual acknowledgement — a queue or topic is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
