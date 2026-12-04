@@ -72,11 +72,12 @@ pub struct ActiveMqTransport {
     /// Who CONNECT presents as its `login`, where anyone, and the
     /// `passcode` it presents where its Location names no secret; where it
     /// names one, the secret's password replaces it at each connection
-    /// ([`transport::secured::logged_in`]).
+    /// ([`transport::presenting::logged_in`]).
     login: Option<Login>,
-    /// The secret its Location names, read at each connection (ADR-0019,
-    /// amendment 2026-11-25).
-    secret: Option<transport::Secured>,
+    /// The identity its Location presents — its own secret or a Party's
+    /// `password` identity — each secret read at each connection (ADR-0019,
+    /// amendment 2026-11-25, and clause 3, amendment 2026-12-03).
+    presenting: Option<transport::Presenting>,
     timeout: Option<Duration>,
     /// The clients a send goes on, connected once per broker and kept.
     clients: Pool<Client>,
@@ -95,7 +96,7 @@ impl ActiveMqTransport {
             server: server.into(),
             queue: queue.into(),
             login: None,
-            secret: None,
+            presenting: None,
             timeout: None,
             clients: Pool::new(),
             subscriptions: Pool::new(),
@@ -122,8 +123,14 @@ impl ActiveMqTransport {
     /// now where it names one: each new connection reads it, a kept one
     /// never again.
     fn connect_to(&self, server: &str) -> Result<Client> {
-        let presented =
-            |login: &Login| transport::secured::logged_in(login, self.secret.as_ref(), "activemq");
+        let presented = |login: &Login| {
+            transport::presenting::logged_in(
+                login,
+                self.presenting.as_ref(),
+                &transport::Channel::clear(),
+                "activemq",
+            )
+        };
         let login = self.login.as_ref().map(presented).transpose()?;
         Client::connect(server, login.as_ref(), self.timeout)
     }
@@ -305,14 +312,16 @@ impl Configured for ActiveMqTransport {
         Ok(transport)
     }
 
-    /// The password the Location's secret holds, as the `passcode` beside
-    /// its `user`, read at each connection. A secret named without a user
-    /// is refused: it would go out as nobody's passcode.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        if self.login.is_none() {
-            return Err(transport::secured::without_user(&secret, "user"));
-        }
-        self.secret = Some(secret);
+    /// A STOMP CONNECT presents a `login` and its `passcode`.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
+
+    /// The password the identity presents, as the `passcode` beside its
+    /// `login` — the user a Party's identity names, else the Location's
+    /// `user` — read at each connection. The Location's own secret named
+    /// without a user is refused: it would go out as nobody's passcode.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.login = transport::presenting::login_for(self.login.take(), &presenting, "user")?;
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }
@@ -738,7 +747,7 @@ mod tests {
         let location = format!("activemq://{address}");
         let near = ActiveMqTransport::open(&location, Applies::Send, &given)
             .expect("built")
-            .secured_by(kept.secured("partner-x.activemq"))
+            .presenting(kept.presenting("partner-x.activemq"))
             .expect("a user is named");
         let unset = near.send("/queue/orders", b"x").expect_err("not set");
         assert!(unset.retryable, "asked again at the next connection");
@@ -763,10 +772,43 @@ mod tests {
         sender.join().expect("thread").expect("sent");
 
         let unnamed = ActiveMqTransport::open(&location, Applies::Send, &given[..1]);
-        let Err(refused) = unnamed.expect("built").secured_by(kept.secured("x")) else {
+        let Err(refused) = unnamed.expect("built").presenting(kept.presenting("x")) else {
             panic!("no user is named");
         };
         assert!(refused.message.contains("\"user\" setting"), "{refused}");
+    }
+
+    /// A Party's `password` identity logs in as the user it names, with its
+    /// own secret, where the Location names no user: the far end sees the
+    /// Party, and no record of the identity says its secret.
+    #[test]
+    fn a_partys_identity_logs_in_as_its_user_and_never_says_its_secret() {
+        use transport::secured::Kept;
+        let kept = std::sync::Arc::new(Kept::default());
+        let drawn = Kept::drawn();
+        kept.set("party-x.activemq", xcore::SecretKind::Password, &drawn);
+        let far_end = ActiveMqTransport::new("127.0.0.1:0", "/queue/orders")
+            .logging_in(Login::new("party-x-user", &drawn))
+            .timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let given = [text("destination", "/queue/orders"), text("timeout", "2s")];
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Login, "party-x-user", "party-x.activemq")],
+        );
+        assert!(!format!("{party:?}").contains(&drawn), "never its secret");
+        let near = ActiveMqTransport::open(&format!("activemq://{address}"), Applies::Send, &given)
+            .expect("built")
+            .presenting(party)
+            .expect("the Party names its user");
+        let sending = near.clone();
+        let sender = std::thread::spawn(move || sending.send("/queue/orders", b"party"));
+        let mut session = far_end.accept_one(&listener).expect("admitted");
+        assert_eq!(session.connect().header("login"), Some("party-x-user"));
+        let sent = session.next_send().expect("sent").expect("one");
+        assert_eq!(sent.bytes, b"party");
+        sender.join().expect("thread").expect("sent");
     }
 
     #[test]
