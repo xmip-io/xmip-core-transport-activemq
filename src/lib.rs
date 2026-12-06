@@ -13,10 +13,11 @@
 //! the message again. A queue or a
 //! topic is a Location: `/queue/orders`, `/topic/prices`. A Receive
 //! Location subscribes and takes what is delivered; a Send Location sends.
-//! Either may instead accept clients directly through [`Session`], one
-//! client's worth of broker.
+//! [`Session`] is one client's worth of broker, the far end a test stands
+//! up (ADR-0051); no Location accepts clients through it.
 //!
-//! TLS is `xmip-core-library-tls`'s, per ADR-0033. `OpenWire`, the
+//! No TLS is spoken yet: this crate links no `xmip-core-library-tls`, the
+//! one TLS it would take (ADR-0033; open problem 278). `OpenWire`, the
 //! brokers' native protocol, is binary and versioned and would be its own
 //! technology; STOMP is what both brokers document for other languages.
 //!
