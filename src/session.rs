@@ -246,7 +246,9 @@ impl Session {
                 .push(body.to_vec());
             return Ok(());
         };
-        self.next_message += 1;
+        // An id names one unanswered message on this connection, so one that
+        // wraps past a long-long names none still unanswered.
+        self.next_message = self.next_message.wrapping_add(1);
         let message_id = self.next_message.to_string();
         self.unanswered
             .push((message_id.clone(), destination.to_string(), body.to_vec()));

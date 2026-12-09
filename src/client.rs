@@ -242,8 +242,11 @@ impl Client {
         }
     }
 
+    /// The next receipt or subscription id. An id names one awaited answer
+    /// on this connection, so one that wraps past a long-long names none
+    /// still awaited.
     fn next_id(&mut self) -> String {
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         self.next_id.to_string()
     }
 

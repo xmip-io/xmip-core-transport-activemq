@@ -152,11 +152,16 @@ pub fn read(reader: &mut impl BufRead) -> Result<Option<Frame>> {
 
 /// A body of `length` bytes, and the NUL after it.
 fn counted(reader: &mut impl BufRead, length: &str) -> Result<Vec<u8>> {
-    let length: usize = length
-        .parse()
-        .map_err(|_| protocol_error(format!("a content-length that is not a number: {length}")))?;
+    let length: usize = length.parse().map_err(|unread| {
+        protocol_error(format!(
+            "a content-length that is not a number: {length}, {unread}"
+        ))
+    })?;
     ceiling::within(length, MAX_BODY, "Xmip reads in one body")?;
-    let mut body = read::exact(reader, length + 1, "a frame body")?;
+    let with_nul = length.checked_add(1).ok_or_else(|| {
+        protocol_error(format!("a content-length past what Xmip counts, {length}"))
+    })?;
+    let mut body = read::exact(reader, with_nul, "a frame body")?;
     if body.pop() != Some(0) {
         return Err(protocol_error("a body not followed by NUL"));
     }
@@ -213,6 +218,8 @@ fn unescape(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn round_trip(frame: &Frame) -> Frame {
@@ -257,17 +264,20 @@ mod tests {
         let frame = read(&mut reader).expect("read").expect("one");
         assert_eq!(frame.command, "MESSAGE");
         assert_eq!(frame.body, b"hello");
-        assert!(read(&mut reader).expect("closed").is_none());
+        assert_matches!(read(&mut reader).expect("closed"), None);
     }
 
     #[test]
     fn what_is_not_stomp_is_refused() {
-        assert!(read(&mut &b"SEND\nno colon\n\n\0"[..]).is_err(), "colon");
-        assert!(read(&mut &b"SEND\n"[..]).is_err(), "ends in headers");
-        assert!(read(&mut &b"SEND\n\nbody without nul"[..]).is_err());
-        assert!(read(&mut &b"SEND\ncontent-length:3\n\nabcd"[..]).is_err());
-        assert!(read(&mut &b"SEND\ncontent-length:x\n\n\0"[..]).is_err());
-        assert!(read(&mut &b"SEND\na:\\q\n\n\0"[..]).is_err(), "escape");
-        assert!(read(&mut &b"SEND\ncontent-length:99999999999\n\n"[..]).is_err());
+        assert_matches!(read(&mut &b"SEND\nno colon\n\n\0"[..]), Err(_), "colon");
+        assert_matches!(read(&mut &b"SEND\n"[..]), Err(_), "ends in headers");
+        assert_matches!(read(&mut &b"SEND\n\nbody without nul"[..]), Err(_));
+        assert_matches!(read(&mut &b"SEND\ncontent-length:3\n\nabcd"[..]), Err(_));
+        assert_matches!(read(&mut &b"SEND\ncontent-length:x\n\n\0"[..]), Err(_));
+        assert_matches!(read(&mut &b"SEND\na:\\q\n\n\0"[..]), Err(_), "escape");
+        assert_matches!(
+            read(&mut &b"SEND\ncontent-length:99999999999\n\n"[..]),
+            Err(_)
+        );
     }
 }
