@@ -36,6 +36,9 @@ pub enum Event {
 /// What the session holds: messages per destination, not yet delivered.
 pub type Queues = BTreeMap<String, Vec<Vec<u8>>>;
 
+/// One client's session: the CONNECT it sent shown as every [`Frame`] is,
+/// its passcode never.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -105,7 +108,7 @@ impl Session {
                 .with_header("version", "1.2")
                 .with_header("server", "xmip/0.1.0")
                 .with_header("heart-beat", "0,0")
-                .with_header("session", &format!("xmip-{}", peer.port())),
+                .with_header("session", format!("xmip-{}", peer.port())),
         )?;
         Ok(session)
     }
@@ -180,7 +183,7 @@ impl Session {
                         "/"
                     };
                     let origin = format!("activemq://{}{slash}{destination}", self.peer);
-                    Event::Sent(Taken::new(origin, frame.body.clone()))
+                    Event::Sent(Taken::new(origin, frame.body))
                 }
                 "SUBSCRIBE" => {
                     let id = frame.header("id").unwrap_or_default().to_string();
@@ -249,7 +252,7 @@ impl Session {
             .push((message_id.clone(), destination.to_string(), body.to_vec()));
         self.write(
             &Frame::new("MESSAGE")
-                .with_header("subscription", &id)
+                .with_header("subscription", id)
                 .with_header("message-id", &message_id)
                 .with_header("ack", &message_id)
                 .with_header("destination", destination)

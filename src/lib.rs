@@ -66,7 +66,7 @@ use transport::{
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ActiveMqTransport {
     server: String,
     queue: String,
@@ -677,8 +677,7 @@ mod tests {
                 .logging_in(Login::new("xmip", "wrong"))
                 .timing_out_after(secs(2))
                 .connect()
-                .err()
-                .expect("refused")
+                .expect_err("refused")
         });
         assert!(
             far_end.accept_one(&listener).is_err(),
@@ -696,13 +695,17 @@ mod tests {
             // Read to the end rather than closing: a reset can discard bytes
             // the peer has not read yet, and then the failure under test is a
             // dropped connection rather than the answer that is not STOMP.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the stand-in only waits for the client to go; how it goes is not \
+                          what is tested"
+            )]
             let _ = std::io::Read::read_to_end(&mut stream, &mut Vec::new());
         });
         let error = ActiveMqTransport::new(address, "/queue/x")
             .timing_out_after(secs(2))
             .connect()
-            .err()
-            .expect("not stomp");
+            .expect_err("not stomp");
         assert!(!error.retryable, "{error}");
         let transport = ActiveMqTransport::new("127.0.0.1:0", "/queue/x");
         assert!(transport.claims().is_none());
@@ -757,7 +760,7 @@ mod tests {
         kept.set("partner-x.activemq", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("/queue/orders", b"x").err());
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("not authorized"), "{refused}");
         let wrong = sender.join().expect("thread").expect("refused");
         assert!(wrong.message.contains("ERROR: not authorized"), "{wrong}");

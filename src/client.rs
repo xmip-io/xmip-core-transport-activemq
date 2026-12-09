@@ -33,6 +33,7 @@ pub struct Message {
 /// One connected client: sends, subscribes, takes what the broker sends.
 /// Kept between sends while the broker keeps it open: CONNECT asks for no
 /// heart-beat, so an idle client is not timed out for silence.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -146,7 +147,7 @@ impl Client {
                 },
             };
             match frame.command.as_str() {
-                "MESSAGE" => return Ok(Some(self.message(&frame))),
+                "MESSAGE" => return Ok(Some(self.message(frame))),
                 "ERROR" => return Err(refused(&frame)),
                 _ => {}
             }
@@ -200,7 +201,9 @@ impl Client {
         self.await_receipt(&receipt)
     }
 
-    fn message(&self, frame: &Frame) -> Message {
+    /// What a MESSAGE delivered: the frame is taken, its body and its
+    /// headers the message's.
+    fn message(&self, frame: Frame) -> Message {
         let destination = frame.header("destination").unwrap_or_default();
         let id = frame.header("message-id").unwrap_or_default();
         let ack = frame.header("ack").unwrap_or(id).to_string();
@@ -209,14 +212,15 @@ impl Client {
         } else {
             "/"
         };
+        let origin_uri = format!(
+            "activemq://{}{slash}{destination}?message-id={id}",
+            self.server
+        );
         Message {
-            origin_uri: format!(
-                "activemq://{}{slash}{destination}?message-id={id}",
-                self.server
-            ),
-            body: frame.body.clone(),
+            origin_uri,
+            body: frame.body,
             ack,
-            headers: frame.headers.clone(),
+            headers: frame.headers,
         }
     }
 

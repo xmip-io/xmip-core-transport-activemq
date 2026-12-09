@@ -8,27 +8,55 @@
 //! one the body runs to the first NUL. Bare newlines between frames are
 //! heart-beats and are skipped.
 
+use std::fmt;
 use std::io::BufRead;
 
 use net::MAX_BODY;
 use net::ceiling;
 use net::read;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
+
+/// The header a CONNECT carries the login's secret in.
+const PASSCODE: &str = "passcode";
 
 /// One frame, either direction.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
     pub command: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
+/// Every header shown but a [`PASSCODE`]'s value: a CONNECT carries the
+/// login's secret there.
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let shown = if name == PASSCODE {
+                    "(secret)"
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("Frame")
+            .field("command", &self.command)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
 impl Frame {
     /// `command`, no headers, no body.
     #[must_use]
-    pub fn new(command: &str) -> Self {
+    pub fn new(command: impl Into<String>) -> Self {
         Self {
-            command: command.to_string(),
+            command: command.into(),
             headers: Vec::new(),
             body: Vec::new(),
         }
@@ -36,15 +64,15 @@ impl Frame {
 
     /// With this header too.
     #[must_use]
-    pub fn with_header(mut self, name: &str, value: &str) -> Self {
-        self.headers.push((name.to_string(), value.to_string()));
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
         self
     }
 
     /// With this body.
     #[must_use]
-    pub fn with_body(mut self, body: &[u8]) -> Self {
-        self.body = body.to_vec();
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
         self
     }
 
@@ -99,7 +127,7 @@ pub fn read(reader: &mut impl BufRead) -> Result<Option<Frame>> {
             break line;
         }
     };
-    let mut frame = Frame::new(&command);
+    let mut frame = Frame::new(command);
     loop {
         let line = read::line(reader)?
             .ok_or_else(|| protocol_error("a frame that ends in its headers"))?;
@@ -128,10 +156,7 @@ fn counted(reader: &mut impl BufRead, length: &str) -> Result<Vec<u8>> {
         .parse()
         .map_err(|_| protocol_error(format!("a content-length that is not a number: {length}")))?;
     ceiling::within(length, MAX_BODY, "Xmip reads in one body")?;
-    let mut body = vec![0u8; length + 1];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| classify("reading a frame body", &e))?;
+    let mut body = read::exact(reader, length + 1, "a frame body")?;
     if body.pop() != Some(0) {
         return Err(protocol_error("a body not followed by NUL"));
     }
@@ -213,6 +238,16 @@ mod tests {
         assert!(encode(&connect).starts_with(b"CONNECT\nhost:a:b\n\n"));
         assert_eq!(round_trip(&connect).header("host"), Some("a:b"));
         assert_eq!(round_trip(&Frame::new("DISCONNECT")).body, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn a_frame_shown_never_shows_its_passcode() {
+        let connect = Frame::new("CONNECT")
+            .with_header("login", "xmip")
+            .with_header(PASSCODE, "the-password");
+        let shown = format!("{connect:?}");
+        assert!(shown.contains("xmip"), "{shown}");
+        assert!(!shown.contains("the-password"), "{shown}");
     }
 
     #[test]
