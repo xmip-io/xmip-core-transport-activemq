@@ -47,6 +47,8 @@ pub mod frame;
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -165,16 +167,18 @@ impl ActiveMqTransport {
     /// `activemq://host:61613/queue/orders`, `host:61613/queue/orders` —
     /// or is a destination alone on this transport's broker, or empty and
     /// this transport's destination (`transport::destination::named`).
-    fn resolve(&self, target: &str) -> (String, String) {
+    /// Lent from the target or the transport; a destination is made only
+    /// where its slash is not written.
+    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, Cow<'a, str>) {
         let Some(target) = transport::destination::named(target) else {
-            return (self.server.clone(), self.queue.clone());
+            return (&self.server, Cow::Borrowed(&self.queue));
         };
         match Target::naming_server(Self::SCHEMES, target) {
             Some(named) if named.path().is_empty() && !named.scheme().is_empty() => {
-                (named.authority().to_string(), self.queue.clone())
+                (named.authority(), Cow::Borrowed(&self.queue))
             }
-            Some(named) => (named.authority().to_string(), format!("/{}", named.path())),
-            None => (self.server.clone(), target.to_string()),
+            Some(named) => (named.authority(), Cow::Owned(format!("/{}", named.path()))),
+            None => (&self.server, Cow::Borrowed(target)),
         }
     }
 }
@@ -258,8 +262,8 @@ impl ActiveMqTransport {
     fn send_under(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let (server, destination) = self.resolve(target);
         self.clients.exchange(
-            &server,
-            || self.connect_to(&server),
+            server,
+            || self.connect_to(server),
             |client| client.send(&destination, bytes, key),
         )
     }
@@ -721,24 +725,18 @@ mod tests {
         assert_eq!(transport.name(), "activemq");
         assert_eq!(
             transport.resolve("activemq://h:1/queue/a"),
-            ("h:1".to_string(), "/queue/a".to_string())
+            ("h:1", "/queue/a".into())
         );
-        assert_eq!(
-            transport.resolve("h:1/topic/b"),
-            ("h:1".to_string(), "/topic/b".to_string())
-        );
+        assert_eq!(transport.resolve("h:1/topic/b"), ("h:1", "/topic/b".into()));
         assert_eq!(
             transport.resolve("/queue/c"),
-            ("127.0.0.1:0".to_string(), "/queue/c".to_string())
+            ("127.0.0.1:0", "/queue/c".into())
         );
         assert_eq!(
             transport.resolve("activemq://h:1"),
-            ("h:1".to_string(), "/queue/x".to_string())
+            ("h:1", "/queue/x".into())
         );
-        assert_eq!(
-            transport.resolve(""),
-            ("127.0.0.1:0".to_string(), "/queue/x".to_string())
-        );
+        assert_eq!(transport.resolve(""), ("127.0.0.1:0", "/queue/x".into()));
     }
 
     #[test]

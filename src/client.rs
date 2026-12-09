@@ -1,6 +1,7 @@
 //! The client's side of one connection to a broker.
 
 use std::collections::VecDeque;
+use std::fmt::NumBuffer;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::{Login, socket};
 
-use crate::frame::{Frame, encode, read};
+use crate::frame::{self, Frame, read};
 
 /// The header a keyed SEND carries its deduplication key in: Artemis's
 /// duplicate detection property, which the broker takes a STOMP header as
@@ -44,6 +45,9 @@ pub struct Client {
     /// A message on this subscription was left unanswered for the broker
     /// to deliver again ([`Client::withhold`]).
     withheld: bool,
+    /// The buffer each frame is written in, kept between frames and
+    /// emptied as each goes.
+    written: Vec<u8>,
 }
 
 impl Client {
@@ -63,17 +67,20 @@ impl Client {
             next_id: 0,
             pending: VecDeque::new(),
             withheld: false,
+            written: Vec::new(),
         };
-        let mut connect = Frame::new("CONNECT")
-            .with_header("accept-version", "1.2")
-            .with_header("host", host_of(server))
-            .with_header("heart-beat", "0,0");
-        if let Some(login) = login {
-            connect = connect
-                .with_header("login", &login.user)
-                .with_header("passcode", &login.password);
-        }
-        client.write(&connect)?;
+        let connect = [
+            ("accept-version", "1.2"),
+            ("host", host_of(server)),
+            ("heart-beat", "0,0"),
+        ];
+        let login = login.into_iter().flat_map(|login| {
+            [
+                ("login", login.user.as_str()),
+                ("passcode", login.password.as_str()),
+            ]
+        });
+        client.put("CONNECT", connect.into_iter().chain(login), &[])?;
         match read(&mut client.reader)? {
             Some(frame) if frame.command == "CONNECTED" => {
                 client.session = frame.header("session").unwrap_or_default().to_string();
@@ -103,17 +110,16 @@ impl Client {
     /// # Errors
     /// Where the broker went away or answered with ERROR.
     pub fn send(&mut self, destination: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
-        let receipt = self.next_id();
-        let mut frame = Frame::new("SEND")
-            .with_header("destination", destination)
-            .with_header("receipt", &receipt)
-            .with_header("content-type", "application/octet-stream");
-        if let Some(key) = key {
-            frame = frame.with_header(DUPLICATE_ID, key);
-        }
-        let frame = frame.with_body(bytes);
-        self.write(&frame)?;
-        self.await_receipt(&receipt)
+        let mut number = NumBuffer::new();
+        let receipt = self.next_id().format_into(&mut number);
+        let headers = [
+            ("destination", destination),
+            ("receipt", receipt),
+            ("content-type", "application/octet-stream"),
+        ];
+        let keyed = key.map(|key| (DUPLICATE_ID, key));
+        self.put("SEND", headers.into_iter().chain(keyed), bytes)?;
+        self.await_receipt(receipt)
     }
 
     /// SUBSCRIBE to `destination` with client-individual acknowledgement;
@@ -122,14 +128,15 @@ impl Client {
     /// # Errors
     /// Where the broker went away.
     pub fn subscribe(&mut self, destination: &str) -> Result<String> {
-        let id = self.next_id();
-        self.write(
-            &Frame::new("SUBSCRIBE")
-                .with_header("id", &id)
-                .with_header("destination", destination)
-                .with_header("ack", "client-individual"),
-        )?;
-        Ok(id)
+        let mut number = NumBuffer::new();
+        let id = self.next_id().format_into(&mut number);
+        let headers = [
+            ("id", id),
+            ("destination", destination),
+            ("ack", "client-individual"),
+        ];
+        self.put("SUBSCRIBE", headers, &[])?;
+        Ok(id.to_owned())
     }
 
     /// The next MESSAGE the broker delivers, or `None` when it closed.
@@ -159,7 +166,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away.
     pub fn ack(&mut self, ack: &str) -> Result<()> {
-        self.write(&Frame::new("ACK").with_header("id", ack))
+        self.put("ACK", [("id", ack)], &[])
     }
 
     /// NACK the message delivered under `ack`: the client did not consume
@@ -170,7 +177,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away.
     pub fn nack(&mut self, ack: &str) -> Result<()> {
-        self.write(&Frame::new("NACK").with_header("id", ack))
+        self.put("NACK", [("id", ack)], &[])
     }
 
     /// Leave a message delivered on this subscription unanswered, for the
@@ -235,15 +242,25 @@ impl Client {
     /// The next receipt or subscription id. An id names one awaited answer
     /// on this connection, so one that wraps past a long-long names none
     /// still awaited.
-    fn next_id(&mut self) -> String {
+    const fn next_id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
-        self.next_id.to_string()
+        self.next_id
     }
 
-    fn write(&mut self, frame: &Frame) -> Result<()> {
-        self.writer
-            .write_all(&encode(frame))
-            .map_err(|e| classify("writing a frame", &e))?;
+    /// Write a frame from where its parts are held, in the buffer kept for
+    /// it, and flush it: the broker waits on each.
+    fn put<'a>(
+        &mut self,
+        command: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        body: &[u8],
+    ) -> Result<()> {
+        frame::put(&mut self.written, command, headers, body);
+        let written = self.writer.write_all(&self.written);
+        // Emptied as it goes, so no frame — a CONNECT's passcode least of
+        // all — stays in what the client holds.
+        self.written.clear();
+        written.map_err(|e| classify("writing a frame", &e))?;
         self.writer
             .flush()
             .map_err(|e| classify("flushing a frame", &e))

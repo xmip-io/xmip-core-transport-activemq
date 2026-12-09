@@ -8,7 +8,7 @@
 //! one the body runs to the first NUL. Bare newlines between frames are
 //! heart-beats and are skipped.
 
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::io::BufRead;
 
 use net::MAX_BODY;
@@ -18,6 +18,8 @@ use transport::error::{Result, protocol_error};
 
 /// The header a CONNECT carries the login's secret in.
 const PASSCODE: &str = "passcode";
+/// The header that says how long the body is.
+const CONTENT_LENGTH: &str = "content-length";
 
 /// One frame, either direction.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,33 +86,75 @@ impl Frame {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+}
 
-    /// Whether the headers of this command are written bare.
-    fn unescaped(&self) -> bool {
-        self.command == "CONNECT" || self.command == "CONNECTED"
-    }
+/// Whether the headers of `command` are written bare.
+fn unescaped(command: &str) -> bool {
+    command == "CONNECT" || command == "CONNECTED"
 }
 
 /// `frame` as bytes on the wire, `content-length` added where the body is
 /// not empty.
 #[must_use]
 pub fn encode(frame: &Frame) -> Vec<u8> {
-    let mut out = format!("{}\n", frame.command).into_bytes();
-    for (name, value) in &frame.headers {
-        let line = if frame.unescaped() {
-            format!("{name}:{value}\n")
+    // The lines as they stand bare and the body, with room for the
+    // content-length line, the blank line and the NUL.
+    let lines = frame
+        .headers
+        .iter()
+        .fold(frame.command.len(), |sum, (name, value)| {
+            sum.saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(2)
+        });
+    let mut out = Vec::with_capacity(lines.saturating_add(frame.body.len()).saturating_add(40));
+    put(
+        &mut out,
+        &frame.command,
+        frame
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &frame.body,
+    );
+    out
+}
+
+/// Append a frame to `out` from where its parts are held: `command`, each
+/// of `headers`, `content-length` where the body is not empty and no
+/// header says it, the blank line, `body` and the NUL that ends it.
+pub fn put<'a>(
+    out: &mut Vec<u8>,
+    command: &str,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    body: &[u8],
+) {
+    let plain = unescaped(command);
+    out.extend_from_slice(command.as_bytes());
+    out.push(b'\n');
+    let mut length_said = false;
+    for (name, value) in headers {
+        length_said |= name == CONTENT_LENGTH;
+        if plain {
+            out.extend_from_slice(name.as_bytes());
+            out.push(b':');
+            out.extend_from_slice(value.as_bytes());
         } else {
-            format!("{}:{}\n", escape(name), escape(value))
-        };
-        out.extend_from_slice(line.as_bytes());
+            escape_into(out, name);
+            out.push(b':');
+            escape_into(out, value);
+        }
+        out.push(b'\n');
     }
-    if !frame.body.is_empty() && frame.header("content-length").is_none() {
-        out.extend_from_slice(format!("content-length:{}\n", frame.body.len()).as_bytes());
+    if !body.is_empty() && !length_said {
+        out.extend_from_slice(CONTENT_LENGTH.as_bytes());
+        out.push(b':');
+        out.extend_from_slice(body.len().format_into(&mut NumBuffer::new()).as_bytes());
+        out.push(b'\n');
     }
     out.push(b'\n');
-    out.extend_from_slice(&frame.body);
+    out.extend_from_slice(body);
     out.push(0);
-    out
 }
 
 /// Read one frame, or `None` when the peer closed between frames.
@@ -137,13 +181,13 @@ pub fn read(reader: &mut impl BufRead) -> Result<Option<Frame>> {
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| protocol_error(format!("a header line without a colon: {line}")))?;
-        if frame.unescaped() {
+        if unescaped(&frame.command) {
             frame.headers.push((name.to_string(), value.to_string()));
         } else {
             frame.headers.push((unescape(name)?, unescape(value)?));
         }
     }
-    frame.body = match frame.header("content-length") {
+    frame.body = match frame.header(CONTENT_LENGTH) {
         Some(length) => counted(reader, length)?,
         None => bare(reader)?,
     };
@@ -178,18 +222,19 @@ fn bare(reader: &mut impl BufRead) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            ':' => out.push_str("\\c"),
-            '\\' => out.push_str("\\\\"),
+/// `text` with STOMP's four escapes, appended to `out`. The four are
+/// ASCII, and no byte of a character past ASCII is, so they are found byte
+/// by byte.
+fn escape_into(out: &mut Vec<u8>, text: &str) {
+    for byte in text.bytes() {
+        match byte {
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b':' => out.extend_from_slice(b"\\c"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
             other => out.push(other),
         }
     }
-    out
 }
 
 fn unescape(text: &str) -> Result<String> {

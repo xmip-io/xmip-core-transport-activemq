@@ -15,7 +15,7 @@ use std::time::Duration;
 use transport::error::{Result, classify, protocol_error};
 use transport::{Login, Taken, socket};
 
-use crate::frame::{Frame, encode, read};
+use crate::frame::{self, Frame, read};
 
 /// What the client did, as [`Session::next_event`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +51,9 @@ pub struct Session {
     /// connection ends, as a broker does.
     unanswered: Vec<(String, String, Vec<u8>)>,
     next_message: u64,
+    /// The buffer each frame is written in, kept between frames and
+    /// emptied as each goes.
+    written: Vec<u8>,
 }
 
 impl Session {
@@ -77,6 +80,7 @@ impl Session {
             subscriptions: Vec::new(),
             unanswered: Vec::new(),
             next_message: 0,
+            written: Vec::new(),
         };
         let connect = match read(&mut session.reader)? {
             Some(frame) if frame.command == "CONNECT" || frame.command == "STOMP" => frame,
@@ -103,13 +107,14 @@ impl Session {
             return session.refuse("not authorized");
         }
         session.connect = connect;
-        session.write(
-            &Frame::new("CONNECTED")
-                .with_header("version", "1.2")
-                .with_header("server", "xmip/0.1.0")
-                .with_header("heart-beat", "0,0")
-                .with_header("session", format!("xmip-{}", peer.port())),
-        )?;
+        let named = format!("xmip-{}", peer.port());
+        let connected = [
+            ("version", "1.2"),
+            ("server", "xmip/0.1.0"),
+            ("heart-beat", "0,0"),
+            ("session", named.as_str()),
+        ];
+        session.put("CONNECTED", connected, &[])?;
         Ok(session)
     }
 
@@ -174,8 +179,8 @@ impl Session {
             };
             let event = match frame.command.as_str() {
                 "SEND" => {
-                    let destination = frame.header("destination").unwrap_or_default().to_string();
-                    self.deliver(&destination, &frame.body)?;
+                    let destination = frame.header("destination").unwrap_or_default();
+                    self.deliver(destination, &frame.body)?;
                     self.receipt(&frame)?;
                     let slash = if destination.starts_with('/') {
                         ""
@@ -234,11 +239,11 @@ impl Session {
     /// # Errors
     /// Where the client went away.
     pub fn deliver(&mut self, destination: &str, body: &[u8]) -> Result<()> {
-        let Some((id, _)) = self
+        let Some(id) = self
             .subscriptions
             .iter()
             .find(|(_, d)| d == destination)
-            .cloned()
+            .map(|(id, _)| id.clone())
         else {
             self.queues
                 .entry(destination.to_string())
@@ -252,21 +257,20 @@ impl Session {
         let message_id = self.next_message.to_string();
         self.unanswered
             .push((message_id.clone(), destination.to_string(), body.to_vec()));
-        self.write(
-            &Frame::new("MESSAGE")
-                .with_header("subscription", id)
-                .with_header("message-id", &message_id)
-                .with_header("ack", &message_id)
-                .with_header("destination", destination)
-                .with_header("content-type", "application/octet-stream")
-                .with_body(body),
-        )
+        let headers = [
+            ("subscription", id.as_str()),
+            ("message-id", message_id.as_str()),
+            ("ack", message_id.as_str()),
+            ("destination", destination),
+            ("content-type", "application/octet-stream"),
+        ];
+        self.put("MESSAGE", headers, body)
     }
 
     /// RECEIPT, where the frame asked for one.
     fn receipt(&mut self, frame: &Frame) -> Result<()> {
         match frame.header("receipt") {
-            Some(receipt) => self.write(&Frame::new("RECEIPT").with_header("receipt-id", receipt)),
+            Some(receipt) => self.put("RECEIPT", [("receipt-id", receipt)], &[]),
             None => Ok(()),
         }
     }
@@ -276,14 +280,22 @@ impl Session {
     /// sent frames after the one refused — a SEND without a receipt does
     /// not wait — would otherwise have the ERROR reset away.
     fn error(&mut self, message: &str) -> Result<()> {
-        self.write(&Frame::new("ERROR").with_header("message", message))?;
+        self.put("ERROR", [("message", message)], &[])?;
         socket::finish(&self.writer)
     }
 
-    fn write(&mut self, frame: &Frame) -> Result<()> {
-        self.writer
-            .write_all(&encode(frame))
-            .map_err(|e| classify("writing a frame", &e))?;
+    /// Write a frame from where its parts are held, in the buffer kept for
+    /// it, and flush it: the client waits on each.
+    fn put<'a>(
+        &mut self,
+        command: &str,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        body: &[u8],
+    ) -> Result<()> {
+        frame::put(&mut self.written, command, headers, body);
+        let written = self.writer.write_all(&self.written);
+        self.written.clear();
+        written.map_err(|e| classify("writing a frame", &e))?;
         self.writer
             .flush()
             .map_err(|e| classify("flushing a frame", &e))
