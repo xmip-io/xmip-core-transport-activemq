@@ -378,7 +378,7 @@ mod tests {
     use std::assert_matches;
     use transport::arrived::next_arrival;
     use transport::payload::{edge_payloads, sized_payloads};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -386,22 +386,19 @@ mod tests {
 
     #[test]
     fn activemq_declares_its_settings_and_reads_through_them() {
-        assert_eq!(ActiveMqTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            (
-                "destination".to_string(),
-                Given::Text("/queue/orders".to_string()),
-            ),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+        ActiveMqTransport::SETTINGS.assert_sound();
+        let settings = [
+            given("destination", "/queue/orders"),
+            given("timeout", "2s"),
         ];
         let transport =
-            ActiveMqTransport::open("broker:61613", Applies::Receive, &given).expect("built");
+            ActiveMqTransport::open("broker:61613", Applies::Receive, &settings).expect("built");
         assert_eq!(transport.server, "broker:61613");
         assert_eq!(transport.queue, "/queue/orders");
         assert_eq!(transport.timeout, Some(secs(2)));
         assert!(transport.login.is_none(), "no user named: no login");
-        let mut named = given.to_vec();
-        named.push(("user".to_string(), Given::Text("orders".to_string())));
+        let mut named = settings.to_vec();
+        named.push(given("user", "orders"));
         let built = ActiveMqTransport::open("broker:61613", Applies::Send, &named).expect("built");
         assert_eq!(
             built.login,
@@ -422,11 +419,8 @@ mod tests {
         let location = format!("activemq://{address}");
         let sender = std::thread::spawn(move || {
             let given = [
-                (
-                    "destination".to_string(),
-                    Given::Text("/queue/orders".to_string()),
-                ),
-                ("timeout".to_string(), Given::Text("2s".to_string())),
+                given("destination", "/queue/orders"),
+                given("timeout", "2s"),
             ];
             let near = ActiveMqTransport::open(&location, Applies::Send, &given)?;
             near.send(ActiveMqTransport::own_target(&location), b"own")?;
@@ -739,11 +733,10 @@ mod tests {
             .logging_in(Login::new("orders", &drawn))
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("destination", "/queue/orders"),
-            text("user", "orders"),
-            text("timeout", "2s"),
+            given("destination", "/queue/orders"),
+            given("user", "orders"),
+            given("timeout", "2s"),
         ];
         let location = format!("activemq://{address}");
         let near = ActiveMqTransport::open(&location, Applies::Send, &given)
@@ -792,8 +785,10 @@ mod tests {
             .logging_in(Login::new("party-x-user", &drawn))
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-        let given = [text("destination", "/queue/orders"), text("timeout", "2s")];
+        let given = [
+            given("destination", "/queue/orders"),
+            given("timeout", "2s"),
+        ];
         let party = kept.party(
             "party-x",
             &[(transport::Frame::Login, "party-x-user", "party-x.activemq")],
