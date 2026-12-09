@@ -191,16 +191,6 @@ impl Client {
         self.withheld
     }
 
-    /// DISCONNECT with a receipt, and wait for it.
-    ///
-    /// # Errors
-    /// Where the broker went away before the receipt.
-    pub fn disconnect(mut self) -> Result<()> {
-        let receipt = self.next_id();
-        self.write(&Frame::new("DISCONNECT").with_header("receipt", &receipt))?;
-        self.await_receipt(&receipt)
-    }
-
     /// What a MESSAGE delivered: the frame is taken, its body and its
     /// headers the message's.
     fn message(&self, frame: Frame) -> Message {
