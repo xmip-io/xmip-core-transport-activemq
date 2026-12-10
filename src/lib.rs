@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "a Party's bytes are read checked; a test indexes what it built"
+    )
+)]
 
 //! Streams that arrive as messages from an `ActiveMQ` broker. One MESSAGE
 //! is one Stream, its destination kept beside it.
@@ -39,6 +47,8 @@ pub mod frame;
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -66,7 +76,7 @@ use transport::{
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ActiveMqTransport {
     server: String,
     queue: String,
@@ -157,16 +167,18 @@ impl ActiveMqTransport {
     /// `activemq://host:61613/queue/orders`, `host:61613/queue/orders` —
     /// or is a destination alone on this transport's broker, or empty and
     /// this transport's destination (`transport::destination::named`).
-    fn resolve(&self, target: &str) -> (String, String) {
+    /// Lent from the target or the transport; a destination is made only
+    /// where its slash is not written.
+    fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, Cow<'a, str>) {
         let Some(target) = transport::destination::named(target) else {
-            return (self.server.clone(), self.queue.clone());
+            return (&self.server, Cow::Borrowed(&self.queue));
         };
         match Target::naming_server(Self::SCHEMES, target) {
             Some(named) if named.path().is_empty() && !named.scheme().is_empty() => {
-                (named.authority().to_string(), self.queue.clone())
+                (named.authority(), Cow::Borrowed(&self.queue))
             }
-            Some(named) => (named.authority().to_string(), format!("/{}", named.path())),
-            None => (self.server.clone(), target.to_string()),
+            Some(named) => (named.authority(), Cow::Owned(format!("/{}", named.path()))),
+            None => (&self.server, Cow::Borrowed(target)),
         }
     }
 }
@@ -250,8 +262,8 @@ impl ActiveMqTransport {
     fn send_under(&self, target: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
         let (server, destination) = self.resolve(target);
         self.clients.exchange(
-            &server,
-            || self.connect_to(&server),
+            server,
+            || self.connect_to(server),
             |client| client.send(&destination, bytes, key),
         )
     }
@@ -396,7 +408,7 @@ mod tests {
         assert_eq!(transport.server, "broker:61613");
         assert_eq!(transport.queue, "/queue/orders");
         assert_eq!(transport.timeout, Some(secs(2)));
-        assert!(transport.login.is_none(), "no user named: no login");
+        assert_matches!(transport.login, None, "no user named: no login");
         let mut named = settings.to_vec();
         named.push(given("user", "orders"));
         let built = ActiveMqTransport::open("broker:61613", Applies::Send, &named).expect("built");
@@ -631,7 +643,7 @@ mod tests {
         let (first, second) = receiver.join().expect("thread").expect("listening");
         assert_eq!(first.body, b"42");
         assert_eq!(first.ack, "1");
-        assert!(second.is_none(), "the broker closed");
+        assert_matches!(second, None, "the broker closed");
     }
 
     #[test]
@@ -644,7 +656,7 @@ mod tests {
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let serving = std::thread::spawn(move || far_end.accept_one(&listener).err());
-        let connect = frame::Frame::new("CONNECT")
+        let connect = Frame::new("CONNECT")
             .with_header("accept-version", "1.2")
             .with_header("login", "xmip")
             .with_header("passcode", "wrong");
@@ -671,11 +683,11 @@ mod tests {
                 .logging_in(Login::new("xmip", "wrong"))
                 .timing_out_after(secs(2))
                 .connect()
-                .err()
-                .expect("refused")
+                .expect_err("refused")
         });
-        assert!(
-            far_end.accept_one(&listener).is_err(),
+        assert_matches!(
+            far_end.accept_one(&listener),
+            Err(_),
             "refused at the far end too"
         );
         let error = stranger.join().expect("thread");
@@ -690,37 +702,35 @@ mod tests {
             // Read to the end rather than closing: a reset can discard bytes
             // the peer has not read yet, and then the failure under test is a
             // dropped connection rather than the answer that is not STOMP.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the stand-in only waits for the client to go; how it goes is not \
+                          what is tested"
+            )]
             let _ = std::io::Read::read_to_end(&mut stream, &mut Vec::new());
         });
         let error = ActiveMqTransport::new(address, "/queue/x")
             .timing_out_after(secs(2))
             .connect()
-            .err()
-            .expect("not stomp");
+            .expect_err("not stomp");
         assert!(!error.retryable, "{error}");
         let transport = ActiveMqTransport::new("127.0.0.1:0", "/queue/x");
         assert!(transport.claims().is_none());
         assert_eq!(transport.name(), "activemq");
         assert_eq!(
             transport.resolve("activemq://h:1/queue/a"),
-            ("h:1".to_string(), "/queue/a".to_string())
+            ("h:1", "/queue/a".into())
         );
-        assert_eq!(
-            transport.resolve("h:1/topic/b"),
-            ("h:1".to_string(), "/topic/b".to_string())
-        );
+        assert_eq!(transport.resolve("h:1/topic/b"), ("h:1", "/topic/b".into()));
         assert_eq!(
             transport.resolve("/queue/c"),
-            ("127.0.0.1:0".to_string(), "/queue/c".to_string())
+            ("127.0.0.1:0", "/queue/c".into())
         );
         assert_eq!(
             transport.resolve("activemq://h:1"),
-            ("h:1".to_string(), "/queue/x".to_string())
+            ("h:1", "/queue/x".into())
         );
-        assert_eq!(
-            transport.resolve(""),
-            ("127.0.0.1:0".to_string(), "/queue/x".to_string())
-        );
+        assert_eq!(transport.resolve(""), ("127.0.0.1:0", "/queue/x".into()));
     }
 
     #[test]
@@ -750,15 +760,14 @@ mod tests {
         kept.set("partner-x.activemq", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("/queue/orders", b"x").err());
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("not authorized"), "{refused}");
         let wrong = sender.join().expect("thread").expect("refused");
         assert!(wrong.message.contains("ERROR: not authorized"), "{wrong}");
         assert!(!wrong.retryable, "{wrong}");
 
         kept.set("partner-x.activemq", Password, &drawn);
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("/queue/orders", b"right"));
+        let sender = std::thread::spawn(move || near.send("/queue/orders", b"right"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.connect().header("login"), Some("orders"));
         let sent = session.next_send().expect("sent").expect("one");
@@ -798,8 +807,7 @@ mod tests {
             .expect("built")
             .presenting(party)
             .expect("the Party names its user");
-        let sending = near.clone();
-        let sender = std::thread::spawn(move || sending.send("/queue/orders", b"party"));
+        let sender = std::thread::spawn(move || near.send("/queue/orders", b"party"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         assert_eq!(session.connect().header("login"), Some("party-x-user"));
         let sent = session.next_send().expect("sent").expect("one");
@@ -814,8 +822,8 @@ mod tests {
         assert_eq!(arrived.bytes, b"sent");
         assert!(arrived.origin_uri.starts_with("activemq://127.0.0.1:"));
         assert!(arrived.origin_uri.contains("/queue/probe"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]
