@@ -228,7 +228,7 @@ impl Transport for ActiveMqTransport {
                         "a message was left for the broker to deliver again",
                     ));
                 }
-                delivered(client, most, Client::next_message)
+                delivered(client, most.min(1), Client::next_message)
             },
         )?;
         Ok(messages
@@ -479,7 +479,11 @@ mod tests {
             let receiving = ActiveMqTransport::new(address, "/queue/orders")
                 .logging_in(Login::new("xmip", "secret"))
                 .timing_out_after(Duration::from_millis(300));
-            let mut arrived = receiving.receive()?.into_iter();
+            let mut batch = Vec::new();
+            for _ in 0..3 {
+                batch.extend(receiving.receive()?);
+            }
+            let mut arrived = batch.into_iter();
             let one = arrived.next().expect("one").taken()?;
             let two = arrived.next().expect("two");
             let origin = two.origin_uri.clone();
