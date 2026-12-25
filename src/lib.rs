@@ -234,8 +234,14 @@ impl Transport for ActiveMqTransport {
         Ok(messages
             .into_iter()
             .map(|message| {
+                let id = message
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "message-id")
+                    .map_or("", |(_, id)| id.as_str());
                 let acknowledgement = answering(&self.subscriptions, &self.server, message.ack);
                 Arrived::whole(message.origin_uri, message.body, acknowledgement)
+                    .with_record(&["activemq", &self.server, &self.queue, id])
                     .detected()
                     .with_headers(Headers::of("stomp").text(message.headers))
             })
