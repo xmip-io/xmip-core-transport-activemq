@@ -18,6 +18,8 @@ A message is answered after the runtime's whole receive cycle, never as it arriv
 
 An ack id names a message on one connection only, so where the broker closed that subscription meanwhile, no other is opened: the broker delivers again what that connection had not answered. Each answer is a single frame on the kept connection, and no reply is awaited. The far end `Session` puts what a connection left unanswered back on its queue when the connection ends, as a broker does, and reports a NACK as `Event::Nacked`.
 
+A node that dies after its Ledger has the Message and before the broker has its answer is delivered it again, so a receive is at least once: a message-id can be what its producer chose, over another protocol or in the SEND itself, so it is no record of what was received (`Arrived::with_record`). Until 2026-12-25 it was, and a second message under an id already seen was acknowledged and lost.
+
 ## The deduplication key
 
 A keyed send (`Outgoing::key`) carries the Journey's identifier in the SEND frame's `_AMQ_DUPL_ID` header (`client::DUPLICATE_ID`), the same on every attempt on one Journey. Artemis takes a STOMP header as a message property, and this one is its duplicate detection id: a SEND whose id the address already holds within its cache is dropped. ActiveMQ Classic has no such detection over STOMP and hands the header to its consumer as a property, which recognizes the repeat by it. An unkeyed `send` carries none.
