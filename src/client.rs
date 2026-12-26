@@ -9,7 +9,7 @@ use std::time::Duration;
 use net::authority::host_of;
 use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, socket};
+use transport::{Login, Zeroizing, login_line, socket};
 
 use crate::frame::{self, Frame, read};
 
@@ -47,7 +47,7 @@ pub struct Client {
     withheld: bool,
     /// The buffer each frame is written in, kept between frames and
     /// emptied as each goes.
-    written: Vec<u8>,
+    written: Zeroizing<Vec<u8>>,
 }
 
 impl Client {
@@ -67,7 +67,7 @@ impl Client {
             next_id: 0,
             pending: VecDeque::new(),
             withheld: false,
-            written: Vec::new(),
+            written: login_line(),
         };
         let connect = [
             ("accept-version", "1.2"),
@@ -81,6 +81,8 @@ impl Client {
             ]
         });
         client.put("CONNECT", connect.into_iter().chain(login), &[])?;
+        // The buffer the passcode went out of, wiped.
+        client.written = login_line();
         match read(&mut client.reader)? {
             Some(frame) if frame.command == "CONNECTED" => {
                 client.session = frame.header("session").unwrap_or_default().to_string();
@@ -257,8 +259,6 @@ impl Client {
     ) -> Result<()> {
         frame::put(&mut self.written, command, headers, body);
         let written = self.writer.write_all(&self.written);
-        // Emptied as it goes, so no frame — a CONNECT's passcode least of
-        // all — stays in what the client holds.
         self.written.clear();
         written.map_err(|e| classify("writing a frame", &e))?;
         self.writer
