@@ -25,6 +25,7 @@ pub const SETTINGS: &Settings = &Settings {
                       login when left out.",
             applies: Applies::Both,
         },
+        transport::PERSISTENT,
         transport::configured::timeout(
             Applies::Both,
             None,

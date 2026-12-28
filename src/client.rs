@@ -2,14 +2,15 @@
 
 use std::collections::VecDeque;
 use std::fmt::NumBuffer;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use net::authority::host_of;
 use transport::error::{Result, classify, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, Zeroizing, login_line, socket};
+use transport::subscription::Subscribed;
+use transport::{Login, Zeroizing, connected, login_line, socket};
 
 use crate::frame::{self, Frame, read};
 
@@ -107,11 +108,18 @@ impl Client {
 
     /// SEND `bytes` to `destination`, under `key` as its
     /// [`DUPLICATE_ID`] where there is one, and wait for the RECEIPT that
-    /// says the broker has it.
+    /// says the broker has it: on its storage where `persistent`, the header
+    /// the broker keeps a message through its restart by.
     ///
     /// # Errors
     /// Where the broker went away or answered with ERROR.
-    pub fn send(&mut self, destination: &str, bytes: &[u8], key: Option<&str>) -> Result<()> {
+    pub fn send(
+        &mut self,
+        destination: &str,
+        bytes: &[u8],
+        key: Option<&str>,
+        persistent: bool,
+    ) -> Result<()> {
         let mut number = NumBuffer::new();
         let receipt = self.next_id().format_into(&mut number);
         let headers = [
@@ -120,7 +128,9 @@ impl Client {
             ("content-type", "application/octet-stream"),
         ];
         let keyed = key.map(|key| (DUPLICATE_ID, key));
-        self.put("SEND", headers.into_iter().chain(keyed), bytes)?;
+        let kept = persistent.then_some(("persistent", "true"));
+        let headers = headers.into_iter().chain(keyed).chain(kept);
+        self.put("SEND", headers, bytes)?;
         self.await_receipt(receipt)
     }
 
@@ -272,6 +282,26 @@ impl Pooled for Client {
     /// delivered waits unread.
     fn usable(&mut self) -> bool {
         self.pending.is_empty() && alive(&self.writer)
+    }
+}
+
+impl Subscribed for Client {
+    /// Past the line ends a broker may write between two frames.
+    fn more(&mut self) -> bool {
+        while self.pending.is_empty() {
+            if !connected::come(&mut self.reader) {
+                return false;
+            }
+            match self.reader.buffer().first() {
+                Some(b'\n' | b'\r') => self.reader.consume(1),
+                _ => return true,
+            }
+        }
+        true
+    }
+
+    fn reads(&self) -> Result<net::reads::Reads> {
+        connected::reads(&self.reader)
     }
 }
 

@@ -44,6 +44,8 @@ pub mod declaration;
 #[cfg(feature = "default")]
 pub mod frame;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod session;
 
 #[cfg(feature = "default")]
@@ -64,13 +66,9 @@ pub use session::{Event, Queues, Session};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
 use transport::{
-    Acknowledgement, ArrivalIdentity, Arrived, Configured, Directions, Headers, Login, Pool, Taken,
-    Transport, Verdict, pool::delivered, socket,
+    Acknowledgement, Arrived, Configured, Directions, Headers, Login, Pool, Transport, Verdict,
+    socket,
 };
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
@@ -90,6 +88,8 @@ pub struct ActiveMqTransport {
     /// amendment 2026-11-25, and clause 3, amendment 2026-12-03).
     presenting: Option<transport::Presenting>,
     timeout: Option<Duration>,
+    /// Whether the broker is asked to keep what is sent through its restart.
+    persistent: bool,
     /// The clients a send goes on, connected once per broker and kept.
     clients: Pool<Client>,
     /// The client a receive takes from, connected and subscribed on the
@@ -109,6 +109,7 @@ impl ActiveMqTransport {
             login: None,
             presenting: None,
             timeout: None,
+            persistent: true,
             clients: Pool::new(),
             subscriptions: Pool::new(),
         }
@@ -138,7 +139,7 @@ impl ActiveMqTransport {
             transport::presenting::logged_in(
                 login,
                 self.presenting.as_ref(),
-                &transport::Channel::clear(),
+                &transport::presenting::channel_to(server, false),
                 "activemq",
             )
         };
@@ -204,11 +205,13 @@ impl Transport for ActiveMqTransport {
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Waits("the broker is drained until quiet for the timeout")
+        transport::Waiting::Waits(
+            "what has come is handed on at once; where nothing has, the first is waited for",
+        )
     }
 
-    /// Take what the broker delivers until it has been quiet for the
-    /// timeout or closes, on the subscription the first receive made and
+    /// Take one message that came, or the first that comes where none has,
+    /// on the subscription the first receive made and
     /// kept: what the broker delivered between two receives waits in the
     /// socket. A quiet queue is an empty vector, not an error. Nothing is
     /// acknowledged here: each message's acknowledgement ([`answering`])
@@ -217,13 +220,14 @@ impl Transport for ActiveMqTransport {
     /// subscription is let go here, at the next receive, and a new one made,
     /// so the broker delivers again what was left unanswered.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let messages = self.subscriptions.exchange(
+        let messages = self.subscriptions.delivered(
             self.server.as_str(),
             || {
                 let mut client = self.connect()?;
                 client.subscribe(&self.queue)?;
                 Ok(client)
             },
+            most.min(1),
             |client| {
                 if client.withholds() {
                     // Let go, so that the broker delivers again what was
@@ -232,7 +236,7 @@ impl Transport for ActiveMqTransport {
                         "a message was left for the broker to deliver again",
                     ));
                 }
-                delivered(client, most.min(1), Client::next_message)
+                client.next_message()
             },
         )?;
         Ok(messages
@@ -246,8 +250,16 @@ impl Transport for ActiveMqTransport {
             .collect())
     }
 
+    fn stop_waiting(&self) {
+        self.subscriptions.stop_waiting();
+    }
+
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("a STOMP SEND is one frame the broker takes whole")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("the broker hands a message over as one STOMP frame")
     }
 
     /// SEND on the client kept for the broker, connected on the first send
@@ -268,7 +280,7 @@ impl ActiveMqTransport {
         self.clients.exchange(
             server,
             || self.connect_to(server),
-            |client| client.send(&destination, bytes, key),
+            |client| client.send(&destination, bytes, key, self.persistent),
         )
     }
 }
@@ -323,6 +335,7 @@ impl Configured for ActiveMqTransport {
     /// the login is built without it.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let mut transport = Self::new(address, settings.text("destination"));
+        transport.persistent = transport::configured::persistent(settings);
         transport.login = settings
             .optional_text("user")
             .map(|user| Login::new(user, ""));
@@ -343,56 +356,12 @@ impl Configured for ActiveMqTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl ActiveMqTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one queue called `/queue/probe`.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "/queue/probe").timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for ActiveMqTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut session = self.accept_one(listener)?;
-        // The receipt goes out before the send is reported; the client keeps
-        // its connection for the next.
-        session
-            .next_send()?
-            .ok_or_else(|| protocol_error("the client disconnected without sending"))
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for ActiveMqTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it: its headers say who sent it, the peer is the broker",
-        )
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind()?)))
-    }
-
-    /// A client to `address`, one SEND with a receipt to this transport's
-    /// queue, receipted before it returns.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self {
-            server: address.to_string(),
-            ..self.clone()
-        }
-        .send(&self.queue, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
     use transport::arrived::next_arrival;
+    use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::{Applies, given};
 

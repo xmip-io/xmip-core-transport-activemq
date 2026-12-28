@@ -27,7 +27,7 @@ net = { workspace = true, optional = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net"]
+default = ["declaration", "transport/tls", "dep:net"]
 # The declaration alone.
 declaration = []
 

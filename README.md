@@ -4,9 +4,9 @@ ActiveMQ transport over STOMP 1.2 (Simple Text Oriented Messaging Protocol), whi
 
 ## Sending and receiving
 
-A Send Location sends on a client connected once per broker and kept (`transport::Pool`), each SEND receipted. It sends to the destination its `destination` setting names, on the broker its address names (`Configured::own_target` is `transport::destination::OWN`, read through `transport::destination::named`). A target naming another still wins: `/queue/invoices`, or `activemq://host:61613/queue/invoices` (ADR-0064, amendment 2026-11-10).
+A Send Location sends on a client connected once per broker and kept (`transport::Pool`), each SEND receipted and carrying `persistent:true`, so the receipt is for a message the broker keeps on storage, unless `persistent` is off. It sends to the destination its `destination` setting names, on the broker its address names (`Configured::own_target` is `transport::destination::OWN`, read through `transport::destination::named`). A target naming another still wins: `/queue/invoices`, or `activemq://host:61613/queue/invoices` (ADR-0064, amendment 2026-11-10).
 
-A Receive Location subscribes once: its first receive connects and subscribes, and the subscription stays attached between receives. Each receive gathers deliveries until the broker has been quiet for the timeout (`transport::pool::delivered`). A subscription the broker closed is replaced.
+A Receive Location subscribes once: its first receive connects and subscribes, and the subscription stays attached between receives. Each receive hands on one delivery, at once where it has come, and waits only where none has: for the timeout where one is set, and until the node stops where none is (`transport::Pool::delivered`). A subscription the broker closed is replaced.
 
 ## Acknowledgement
 
@@ -38,6 +38,7 @@ A keyed send (`Outgoing::key`) carries the Journey's identifier in the SEND fram
 | --- | --- | --- | --- |
 | `destination` | both | required | the queue or topic subscribed to, and the send's default target |
 | `user` | both | optional | the login CONNECT presents; none when left out |
+| `persistent` | send | on | the broker keeps each message on storage through its restart; off, a restart loses what no consumer took |
 | `timeout` | both | optional | how long a stalled broker or a quiet destination is waited on |
 
 ## Verification
