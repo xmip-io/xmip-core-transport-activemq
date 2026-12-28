@@ -23,13 +23,11 @@ xcore = { workspace = true }
 # frame's lines and its NUL-ended body read under their ceilings, and the
 # body ceiling itself.
 net = { workspace = true, optional = true }
-# The far end's login compared in constant time.
-codec = { workspace = true, optional = true }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net", "dep:codec"]
+default = ["declaration", "dep:net"]
 # The declaration alone.
 declaration = []
 

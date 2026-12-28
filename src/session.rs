@@ -12,8 +12,9 @@ use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
+use net::login::{Check, Offer, Offered};
 use transport::error::{Result, classify, protocol_error};
-use transport::{Login, Taken, socket};
+use transport::{Taken, socket};
 
 use crate::frame::{self, Frame, read};
 
@@ -58,15 +59,15 @@ pub struct Session {
 
 impl Session {
     /// Accept one client on `listener`, take its CONNECT and answer
-    /// CONNECTED — or ERROR, where it does not speak 1.2 or the login is
-    /// not `expected`.
+    /// CONNECTED — or ERROR, where it does not speak 1.2 or its login is
+    /// not one `check` admits; without a `check` any client is.
     ///
     /// # Errors
     /// Where the connection could not be accepted, the client did not open
     /// with CONNECT, or it was refused.
     pub fn accept(
         listener: &TcpListener,
-        expected: Option<&Login>,
+        check: Option<&Check>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
         let (stream, peer) = socket::accept_tcp(listener, timeout)?;
@@ -90,18 +91,10 @@ impl Session {
         if !versions.split(',').any(|v| v.trim() == "1.2") {
             return session.refuse("only STOMP 1.2 is spoken here");
         }
-        let presented = match (connect.header("login"), connect.header("passcode")) {
-            (Some(user), Some(password)) => Some(Login::new(user, password)),
-            _ => None,
-        };
-        let admitted = expected.is_none_or(|expected| {
-            presented.as_ref().is_some_and(|given| {
-                given.user == expected.user
-                    && codec::constant_time::equal(
-                        given.password.as_bytes(),
-                        expected.password.as_bytes(),
-                    )
-            })
+        let presented = connect.header("login").zip(connect.header("passcode"));
+        let admitted = check.is_none_or(|check| {
+            presented
+                .is_some_and(|(user, secret)| check(&Offer::Password(Offered { user, secret })))
         });
         if !admitted {
             return session.refuse("not authorized");

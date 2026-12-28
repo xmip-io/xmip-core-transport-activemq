@@ -160,7 +160,11 @@ impl ActiveMqTransport {
     /// # Errors
     /// Where the connection could not be accepted or the client refused.
     pub fn accept_one(&self, listener: &TcpListener) -> Result<Session> {
-        Session::accept(listener, self.login.as_ref(), self.timeout)
+        let check = self
+            .login
+            .as_ref()
+            .map(|login| net::login::only(login.user.clone(), login.password.as_str()));
+        Session::accept(listener, check.as_ref(), self.timeout)
     }
 
     /// Where a target names the broker and destination itself —
@@ -676,6 +680,23 @@ mod tests {
         assert_eq!(answer.header("message"), Some("not authorized"));
         let refused = serving.join().expect("the far end").expect("refused");
         assert!(refused.message.contains("not authorized"), "{refused}");
+    }
+
+    #[test]
+    fn an_unknown_user_is_refused_as_a_wrong_passcode_is() {
+        let far_end = ActiveMqTransport::new("127.0.0.1:0", "/queue/x")
+            .logging_in(Login::new("xmip", "secret"))
+            .timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let refused = |user: &str, passcode: &str| {
+            let near = ActiveMqTransport::new(address.clone(), "/queue/x")
+                .logging_in(Login::new(user, passcode))
+                .timing_out_after(secs(2));
+            let near = std::thread::spawn(move || near.connect().expect_err("refused"));
+            let here = far_end.accept_one(&listener).expect_err("refused here too");
+            (near.join().expect("thread"), here)
+        };
+        assert_eq!(refused("nobody", "secret"), refused("xmip", "wrong"));
     }
 
     #[test]
