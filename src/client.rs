@@ -125,7 +125,7 @@ impl Client {
         let headers = [
             ("destination", destination),
             ("receipt", receipt),
-            ("content-type", "application/octet-stream"),
+            ("content-type", codec::mime::OCTET_STREAM),
         ];
         let keyed = key.map(|key| (DUPLICATE_ID, key));
         let kept = persistent.then_some(("persistent", "true"));

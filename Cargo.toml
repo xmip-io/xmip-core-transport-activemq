@@ -11,6 +11,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+# The media types' and header fields' names, each written once.
+codec = { workspace = true }
 # A Technology depends on its parent Capability, never the reverse
 # (repository-model.md). Standard library otherwise: STOMP is a command, a
 # few header lines and a body ended by NUL. Its declaration takes the

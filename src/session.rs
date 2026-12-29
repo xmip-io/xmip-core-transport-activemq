@@ -255,7 +255,7 @@ impl Session {
             ("message-id", message_id.as_str()),
             ("ack", message_id.as_str()),
             ("destination", destination),
-            ("content-type", "application/octet-stream"),
+            ("content-type", codec::mime::OCTET_STREAM),
         ];
         self.put("MESSAGE", headers, body)
     }
