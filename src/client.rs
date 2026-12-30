@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 use std::fmt::NumBuffer;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use net::authority::host_of;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::subscription::Subscribed;
 use transport::{Login, Zeroizing, connected, login_line, socket};
@@ -267,13 +267,7 @@ impl Client {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         body: &[u8],
     ) -> Result<()> {
-        frame::put(&mut self.written, command, headers, body);
-        let written = self.writer.write_all(&self.written);
-        self.written.clear();
-        written.map_err(|e| classify("writing a frame", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a frame", &e))
+        frame::send(&mut self.writer, &mut self.written, command, headers, body)
     }
 }
 

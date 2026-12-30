@@ -9,12 +9,12 @@
 //! heart-beats and are skipped.
 
 use std::fmt::{self, NumBuffer};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 
 use net::MAX_BODY;
 use net::ceiling;
 use net::read;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, classify, protocol_error};
 
 /// The header a CONNECT carries the login's secret in.
 const PASSCODE: &str = "passcode";
@@ -155,6 +155,25 @@ pub fn put<'a>(
     out.push(b'\n');
     out.extend_from_slice(body);
     out.push(0);
+}
+
+/// A frame written to `peer` from where its parts are held, in `buffer`,
+/// which is kept between frames, and flushed: the peer waits on each.
+///
+/// # Errors
+/// Where the connection broke.
+pub fn send<'a>(
+    peer: &mut impl Write,
+    buffer: &mut Vec<u8>,
+    command: &str,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    body: &[u8],
+) -> Result<()> {
+    put(buffer, command, headers, body);
+    let written = peer.write_all(buffer);
+    buffer.clear();
+    written.map_err(|e| classify("writing a frame", &e))?;
+    peer.flush().map_err(|e| classify("flushing a frame", &e))
 }
 
 /// Read one frame, or `None` when the peer closed between frames.

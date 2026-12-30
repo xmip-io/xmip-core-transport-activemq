@@ -8,12 +8,12 @@
 //! through [`crate::Client`].
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use net::login::{Check, Offer, Offered};
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::{Taken, socket};
 
 use crate::frame::{self, Frame, read};
@@ -285,12 +285,6 @@ impl Session {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         body: &[u8],
     ) -> Result<()> {
-        frame::put(&mut self.written, command, headers, body);
-        let written = self.writer.write_all(&self.written);
-        self.written.clear();
-        written.map_err(|e| classify("writing a frame", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a frame", &e))
+        frame::send(&mut self.writer, &mut self.written, command, headers, body)
     }
 }
